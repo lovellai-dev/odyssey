@@ -17,6 +17,7 @@ import pytest
 from odyssey.engine.lifecycle import TaskStatus
 from odyssey.engine.records import MissionRun, TaskRun
 from odyssey.runners.base import TaskContext
+from odyssey.runners.evals import robosuite as robosuite_runner
 from odyssey.runners.evals.robosuite import RobosuiteRunner
 from odyssey.spec import (
     AgentRole,
@@ -63,25 +64,74 @@ class _FakeEnv:
         return {"observation": [0.0]}, reward, done, info
 
 
+class _RobosuiteLikeEnv:
+    """Env with real robosuite's semantics: ``done`` only at the horizon, empty ``info``.
+
+    Success shows only through ``_check_success()``, which turns True once
+    ``solve_at`` steps have run (never when ``solve_at`` is None).
+    """
+
+    def __init__(self, *, solve_at: int | None, horizon: int = 1000):
+        self.solve_at = solve_at
+        self.horizon = horizon
+        self.steps = 0
+
+    def reset(self) -> dict[str, Any]:
+        self.steps = 0
+        return {"observation": [0.0]}
+
+    def _check_success(self) -> bool:
+        return self.solve_at is not None and self.steps >= self.solve_at
+
+    def step(self, action: Any) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
+        self.steps += 1
+        reward = 1.0 if self._check_success() else 0.0
+        return {"observation": [0.0]}, reward, self.steps >= self.horizon, {}
+
+
+class _FakeRuntime:
+    """Stands in for the multi-agent runtime; counts the actions it hands out."""
+
+    def __init__(self) -> None:
+        self.actions = 0
+
+    def begin_episode(self, instruction: str, first_image: Any = None) -> list[str]:
+        return ["lift the cube"]
+
+    def get_action(self, image: Any) -> Any:
+        self.actions += 1
+        return [0.0]
+
+    def close(self) -> None:
+        return
+
+
 def _mission(
     *,
     train_checkpoint: str | None,
     embodiment: str = "franka_panda",
+    with_specialist: bool = False,
 ) -> MissionRun:
+    agents = [
+        AgentSpec(
+            id="pilot",
+            role=AgentRole.PILOT,
+            model=HFModelRef(base="openvla/openvla-7b"),
+        ),
+    ]
+    if with_specialist:
+        agents.append(
+            AgentSpec(
+                id="planner",
+                role=AgentRole.SPECIALIST,
+                model=HFModelRef(base="google/gemma-4-E2B-it"),
+            )
+        )
     spec = Mission(
         metadata=MissionMetadata(name="msn-eval"),
         objective="o",
         acceptance_criteria="a",
-        robot=RobotSpec(
-            embodiment=embodiment,
-            agents=[
-                AgentSpec(
-                    id="pilot",
-                    role=AgentRole.PILOT,
-                    model=HFModelRef(base="openvla/openvla-7b"),
-                ),
-            ],
-        ),
+        robot=RobotSpec(embodiment=embodiment, agents=agents),
         tasks=[
             TrainingTask(
                 name="train",
@@ -161,6 +211,66 @@ async def test_failed_episodes_drop_success_rate(tmp_path: Path) -> None:
     assert result["success_rate"] == 0.0
     assert result["passed"] is False
     assert result["letter_grade"] == "F"
+
+
+# ---------------------------------------------------------------------------
+# Success detection with real robosuite semantics
+# ---------------------------------------------------------------------------
+
+async def test_success_comes_from_env_when_done_never_fires(tmp_path: Path) -> None:
+    """Real robosuite sets ``done`` only at its 1000-step horizon, past the
+    runner's step budget, so success must come from ``_check_success()``."""
+    mission = _mission(train_checkpoint="/tmp/checkpoint")
+    eval_task = mission.tasks[1]
+    env = _RobosuiteLikeEnv(solve_at=5)
+    runner = RobosuiteRunner(
+        env_factory=lambda _b, _r: env,
+        policy_factory=lambda _: lambda obs: [0.0],
+        max_steps_per_episode=50,
+    )
+    result = await runner.run(_ctx(mission, eval_task, tmp_path))
+
+    assert result["success_rate"] == 1.0
+    assert result["passed"] is True
+    assert env.steps == 5  # the episode ends at the first successful step
+    assert result["performance_score"] == 1.0
+
+
+async def test_unsolved_episode_uses_full_budget_and_fails(tmp_path: Path) -> None:
+    mission = _mission(train_checkpoint="/tmp/checkpoint")
+    eval_task = mission.tasks[1]
+    env = _RobosuiteLikeEnv(solve_at=None)
+    runner = RobosuiteRunner(
+        env_factory=lambda _b, _r: env,
+        policy_factory=lambda _: lambda obs: [0.0],
+        max_steps_per_episode=20,
+    )
+    result = await runner.run(_ctx(mission, eval_task, tmp_path))
+
+    assert result["success_rate"] == 0.0
+    assert result["passed"] is False
+    assert env.steps == 20
+
+
+async def test_multi_agent_runtime_also_reads_success_from_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The PILOT + SPECIALIST path shares the step loop, so it must end the
+    episode on ``_check_success()`` too."""
+    mission = _mission(train_checkpoint="/tmp/checkpoint", with_specialist=True)
+    eval_task = mission.tasks[1]
+    env = _RobosuiteLikeEnv(solve_at=5)
+    runtime = _FakeRuntime()
+    monkeypatch.setattr(robosuite_runner, "_build_planned_runtime", lambda *a, **k: runtime)
+    runner = RobosuiteRunner(
+        env_factory=lambda _b, _r: env,
+        max_steps_per_episode=50,
+    )
+    result = await runner.run(_ctx(mission, eval_task, tmp_path))
+
+    assert result["success_rate"] == 1.0
+    assert result["passed"] is True
+    assert runtime.actions == 10  # 2 episodes, each ends at step 5
 
 
 # ---------------------------------------------------------------------------
