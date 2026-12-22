@@ -195,6 +195,83 @@ async def test_no_capture_leaves_videos_empty(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Frame orientation: robosuite renders bottom-to-top; policy + video get upright
+# ---------------------------------------------------------------------------
+
+def _bottom_up_frame() -> Any:
+    """A frame as robosuite's renderer stores it: the scene's top is the LAST row.
+
+    Scene top = 200, scene bottom = 50, so an upright frame has 200 in row 0.
+    """
+    frame = np.full((16, 16, 3), 50, dtype=np.uint8)
+    frame[-1] = 200
+    return frame
+
+
+class _BottomUpFakeEnv(_ImageFakeEnv):
+    def _obs(self) -> dict[str, Any]:
+        return {
+            "agentview_image": _bottom_up_frame(),
+            "robot0_eef_pos": np.array([1.0, 2.0, 3.0]),
+        }
+
+
+def test_upright_obs_flips_only_camera_frames() -> None:
+    eef = np.array([1.0, 2.0, 3.0])
+    raw = {"agentview_image": _bottom_up_frame(), "robot0_eef_pos": eef}
+    out = robosuite_runner._upright_obs(raw)
+
+    assert int(out["agentview_image"][0, 0, 0]) == 200  # scene top is now row 0
+    assert int(out["agentview_image"][-1, 0, 0]) == 50
+    assert out["agentview_image"].flags["C_CONTIGUOUS"]  # safe for torch.from_numpy
+    assert out["robot0_eef_pos"] is eef  # proprio untouched
+    assert int(raw["agentview_image"][0, 0, 0]) == 50  # env's own array not mutated
+
+
+def test_upright_obs_passes_through_non_dict_and_non_image() -> None:
+    assert robosuite_runner._upright_obs([0.0]) == [0.0]
+    # An ``*_image`` key that isn't image-shaped is left alone.
+    assert robosuite_runner._upright_obs({"x_image": [0.0]}) == {"x_image": [0.0]}
+
+
+async def test_policy_and_video_both_get_upright_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for #116: the policy used to get the raw (upside-down) frame
+    while only the video was flipped. Both must see the same upright frame —
+    on the first obs (``reset``) and on every later one (``step``)."""
+    seen_by_policy: list[Any] = []
+    saved: list[list[Any]] = []
+
+    def policy(obs: dict[str, Any]) -> list[float]:
+        seen_by_policy.append(obs["agentview_image"])
+        return [0.0]
+
+    def fake_save(frames: list[Any], path: Path, fps: int = 24) -> Path:
+        saved.append(list(frames))
+        return path
+
+    monkeypatch.setattr(robosuite_runner, "save_rollout_video", fake_save)
+    mission = _mission_with_video()
+    eval_task = mission.tasks[1]
+    eval_task.spec.num_episodes = 1
+    runner = RobosuiteRunner(
+        env_factory=lambda _b, _r: _BottomUpFakeEnv(steps_per_episode=3),
+        policy_factory=lambda _: policy,
+    )
+    await runner.run(_ctx(mission, eval_task, tmp_path))
+
+    assert len(seen_by_policy) == 3  # reset obs + 2 step obs
+    for frame in seen_by_policy:
+        assert int(frame[0, 0, 0]) == 200
+        assert int(frame[-1, 0, 0]) == 50
+    (video_frames,) = saved
+    assert len(video_frames) == 3
+    for policy_frame, video_frame in zip(seen_by_policy, video_frames, strict=True):
+        assert np.array_equal(policy_frame, video_frame)  # flipped once, not twice
+
+
+# ---------------------------------------------------------------------------
 # Dedicated video camera, decoupled from the policy camera
 # ---------------------------------------------------------------------------
 
