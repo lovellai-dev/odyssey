@@ -390,6 +390,11 @@ class RobosuiteRunner(Runner):
                 # robosuite returns (obs, reward, done, info)
                 obs, reward, done, info = step_result
                 episode_return += float(reward)
+                # Plain robosuite leaves info empty and sets done only at its
+                # horizon (1000 steps), past max_steps, so ask the env directly.
+                if _task_succeeded(env):
+                    success = True
+                    break
                 if done:
                     success = bool(
                         info.get("success", reward > 0)
@@ -508,6 +513,17 @@ def _extract_image(obs: Any, image_key: str) -> Any:
     """
     obs_dict = obs if isinstance(obs, dict) else {"observation": obs}
     return obs_dict.get(image_key, next(iter(obs_dict.values())))
+
+
+def _task_succeeded(env: Any) -> bool:
+    """Robosuite's own success check; ``False`` for envs that don't expose one.
+
+    The runner checks after every step and records the episode as a success
+    at the first step where this holds. The task does not have to stay solved
+    until the end of the episode.
+    """
+    check = getattr(env, "_check_success", None)
+    return bool(check()) if callable(check) else False
 
 
 def _capture_frame(frames: list[Any], image: Any) -> None:
