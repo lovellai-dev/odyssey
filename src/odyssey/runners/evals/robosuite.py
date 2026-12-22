@@ -344,7 +344,7 @@ class RobosuiteRunner(Runner):
                 )
                 break
 
-            obs = env.reset()
+            obs = _upright_obs(env.reset())
             episode_return = 0.0
             success = False
             frames: list[Any] = []  # rebound fresh each episode; in-flight encodes keep their own list
@@ -389,6 +389,7 @@ class RobosuiteRunner(Runner):
                 step_result = env.step(action)
                 # robosuite returns (obs, reward, done, info)
                 obs, reward, done, info = step_result
+                obs = _upright_obs(obs)
                 episode_return += float(reward)
                 if done:
                     success = bool(
@@ -500,6 +501,26 @@ def _find_specialist_model(context: TaskContext) -> tuple[str, str | None]:
     raise ValueError("No SPECIALIST agent found in the loadout")
 
 
+def _upright_obs(obs: Any) -> Any:
+    """Return ``obs`` with its camera frames flipped upright.
+
+    Robosuite's offscreen renderer stores frames bottom-to-top (its default
+    OpenGL image convention), so a raw ``<camera>_image`` is upside down. The
+    flip happens once here, right after ``reset()`` / ``step()``, so the policy,
+    the planner and the rollout video all see the same upright frame. Only
+    image-shaped ``*_image`` entries are touched; other keys, and observations
+    that aren't a dict, pass through unchanged.
+    """
+    if not isinstance(obs, dict):
+        return obs
+    return {
+        key: value[::-1].copy()
+        if key.endswith("_image") and getattr(value, "ndim", 0) == 3
+        else value
+        for key, value in obs.items()
+    }
+
+
 def _extract_image(obs: Any, image_key: str) -> Any:
     """Pull the RGB camera frame out of a robosuite observation.
 
@@ -513,13 +534,12 @@ def _extract_image(obs: Any, image_key: str) -> Any:
 def _capture_frame(frames: list[Any], image: Any) -> None:
     """Append one rollout frame to ``frames`` for the demo video.
 
-    Robosuite's offscreen renderer stores frames bottom-to-top, so we flip
-    vertically to get an upright clip. Non-image observations (the
-    ``_extract_image`` fallback) are silently skipped.
+    The frame is already upright (see ``_upright_obs``). Non-image observations
+    (the ``_extract_image`` fallback) are silently skipped.
     """
     frame = to_uint8_frame(image)
     if frame is not None:
-        frames.append(frame[::-1])
+        frames.append(frame)
 
 
 def _resolve_task_instruction(spec: EvaluationTask) -> str:
