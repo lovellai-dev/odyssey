@@ -7,6 +7,7 @@ share state.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ import pytest
 from odyssey.engine.errors import MissionNotFoundError, TaskNotFoundError
 from odyssey.engine.lifecycle import MissionStatus, TaskStatus
 from odyssey.engine.records import MissionRun
-from odyssey.persistence import SqlitePersistence
+from odyssey.persistence import InMemoryPersistence, SqlitePersistence
 from odyssey.spec import (
     AgentRole,
     AgentSpec,
@@ -143,6 +144,24 @@ async def test_list_missions_honors_limit_and_offset(tmp_path: Path) -> None:
     assert len(page1) == 2
     assert len(page2) == 2
     assert {r.id for r in page1}.isdisjoint({r.id for r in page2})
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "in_memory"])
+async def test_list_missions_newest_first(tmp_path: Path, backend: str) -> None:
+    """``odyssey list --limit N`` should show the N most recent missions, and
+    InMemoryPersistence should order them the same way."""
+    p = await _make(tmp_path) if backend == "sqlite" else InMemoryPersistence()
+    ids = {}
+    for day in (2, 1, 3):  # saved out of order
+        run = MissionRun.from_spec(_spec(f"msn-{day}"))
+        run.created_at = datetime(2026, 12, day, tzinfo=timezone.utc)
+        ids[day] = run.id
+        await p.save_mission(run)
+
+    rows = await p.list_missions()
+    assert [r.id for r in rows] == [ids[3], ids[2], ids[1]]
+    newest = await p.list_missions(limit=1)
+    assert [r.id for r in newest] == [ids[3]]
 
 
 # ---------------------------------------------------------------------------
