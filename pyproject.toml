@@ -58,7 +58,8 @@ huggingface = [
 ]
 robosuite = [
     "robosuite>=1.4",
-    "mujoco>=3.0",
+    # robosuite 1.5.2 fails to build an env on MuJoCo 3.10 and later.
+    "mujoco>=3.0,<3.10",
     # imageio[ffmpeg]: encodes rollout videos to mp4 (the ffmpeg plugin ships
     # the encoder). Frames are already rendered by the camera-enabled eval env.
     "imageio[ffmpeg]>=2.31",
