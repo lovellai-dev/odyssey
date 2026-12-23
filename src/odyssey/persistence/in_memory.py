@@ -45,7 +45,7 @@ class InMemoryPersistence(Persistence):
             rows = list(self._missions.values())
         if status is not None:
             rows = [r for r in rows if r.status.value == status]
-        rows.sort(key=lambda r: r.created_at)
+        rows.sort(key=lambda r: r.created_at, reverse=True)
         return [r.model_copy(deep=True) for r in rows[offset : offset + limit]]
 
     async def delete_mission(self, mission_id: str) -> bool:

@@ -128,7 +128,7 @@ class SqlitePersistence(Persistence):
         if status is not None:
             sql += " WHERE status = ?"
             params.append(status)
-        sql += " ORDER BY created_at ASC LIMIT ? OFFSET ?"
+        sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
         async with self._conn() as db:
